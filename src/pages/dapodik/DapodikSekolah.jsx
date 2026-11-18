@@ -407,6 +407,10 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
        const rombelTotal = item.rombel_total || 0;
        const bentukDb = String(item.bentuk_pendidikan || '').trim().toUpperCase();
 
+       // Nilai yang ditambahkan ke kolom per jenjang:
+       // Jika berada di tab ROMBEL, tambahkan jumlah rombel. Jika tidak, tambahkan 1 (unit sekolah).
+       const valToAdd = activeView === 'ROMBEL' ? rombelTotal : 1;
+
        // 1. STATUS SEKOLAH
        if (isNegeri) row.status_n++; else row.status_s++;
        
@@ -421,20 +425,34 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
        if (isNegeri) row.rombel_n += rombelTotal; else row.rombel_s += rombelTotal;
 
        // 4. PEMETAAN JENJANG (Khusus Tampilan "Semua Jenjang")
-       if (JENJANG_GROUPS['PAUD'].includes(bentukDb)) { isNegeri ? row.j_paud_n++ : row.j_paud_s++; }
-       else if (JENJANG_GROUPS['SD'].includes(bentukDb)) { isNegeri ? row.j_sd_n++ : row.j_sd_s++; }
-       else if (JENJANG_GROUPS['SMP'].includes(bentukDb)) { isNegeri ? row.j_smp_n++ : row.j_smp_s++; }
-       else if (JENJANG_GROUPS['SMA'].includes(bentukDb)) { isNegeri ? row.j_sma_n++ : row.j_sma_s++; }
-       else if (JENJANG_GROUPS['SMK'].includes(bentukDb)) { isNegeri ? row.j_smk_n++ : row.j_smk_s++; }
-       else if (JENJANG_GROUPS['SLB (Inklusif)'].includes(bentukDb) || JENJANG_GROUPS['SLB'].includes(bentukDb)) { isNegeri ? row.j_slb_n++ : row.j_slb_s++; }
-       else if (JENJANG_GROUPS['NON FORMAL'].includes(bentukDb)) { isNegeri ? row.j_nonformal_n++ : row.j_nonformal_s++; }
+       if (JENJANG_GROUPS['PAUD'].includes(bentukDb)) { 
+         if (isNegeri) row.j_paud_n += valToAdd; else row.j_paud_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['SD'].includes(bentukDb)) { 
+         if (isNegeri) row.j_sd_n += valToAdd; else row.j_sd_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['SMP'].includes(bentukDb)) { 
+         if (isNegeri) row.j_smp_n += valToAdd; else row.j_smp_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['SMA'].includes(bentukDb)) { 
+         if (isNegeri) row.j_sma_n += valToAdd; else row.j_sma_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['SMK'].includes(bentukDb)) { 
+         if (isNegeri) row.j_smk_n += valToAdd; else row.j_smk_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['SLB (Inklusif)'].includes(bentukDb) || JENJANG_GROUPS['SLB'].includes(bentukDb)) { 
+         if (isNegeri) row.j_slb_n += valToAdd; else row.j_slb_s += valToAdd; 
+       }
+       else if (JENJANG_GROUPS['NON FORMAL'].includes(bentukDb)) { 
+         if (isNegeri) row.j_nonformal_n += valToAdd; else row.j_nonformal_s += valToAdd; 
+       }
 
        row.total_sek++;
        row.total_rombel += rombelTotal;
     });
 
     return Array.from(mapAgg.values()).sort((a, b) => getKabupatenRank(a.wilayah) - getKabupatenRank(b.wilayah));
-  }, [safeDataSekolah, activeKategori, activeTab, listKabupaten]);
+  }, [safeDataSekolah, activeKategori, activeTab, listKabupaten, activeView]);
 
   const grandTotals = useMemo(() => {
     return aggregatedData.reduce((acc, curr) => {
@@ -506,6 +524,7 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
     const worksheet = workbook.addWorksheet(`Rekap ${activeView} - ${safeLabel}`);
 
     if (activeKategori === 'SEMUA' && activeTab === 'SEMUA') {
+        const isRombelView = activeView === 'ROMBEL';
         worksheet.columns = [
           { header: 'No', key: 'no', width: 5 },
           { header: 'Wilayah (Kabupaten/Kota)', key: 'wilayah', width: 30 },
@@ -523,7 +542,7 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
           { header: 'SLB Swasta', key: 'j_slb_s', width: 12 },
           { header: 'Non Formal Negeri', key: 'j_nonformal_n', width: 15 },
           { header: 'Non Formal Swasta', key: 'j_nonformal_s', width: 15 },
-          { header: 'Total Sekolah', key: 'total_sek', width: 15 },
+          { header: isRombelView ? 'Total Rombel' : 'Total Sekolah', key: isRombelView ? 'total_rombel' : 'total_sek', width: 15 },
         ];
     } else if (activeView === 'STATUS') {
        worksheet.columns = [
@@ -753,7 +772,9 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
                        <th colSpan="2" className="px-3 py-3 border-b-2 border-gray-200 hover:bg-gray-100 transition-colors text-violet-600 border-r">SMK</th>
                        <th colSpan="2" className="px-3 py-3 border-b-2 border-gray-200 hover:bg-gray-100 transition-colors text-emerald-600 border-r">SLB</th>
                        <th colSpan="2" className="px-3 py-3 border-b-2 border-gray-200 hover:bg-gray-100 transition-colors text-orange-600 border-r">Non Formal</th>
-                       <th rowSpan="2" className="px-4 py-4 border-b-2 border-gray-200 text-gray-900 bg-gray-100">Total Sekolah</th>
+                       <th rowSpan="2" className="px-4 py-4 border-b-2 border-gray-200 text-gray-900 bg-gray-100">
+                         {activeView === 'ROMBEL' ? 'Total Rombel' : 'Total Sekolah'}
+                       </th>
                     </>
                   ) : (
                     <>
@@ -818,7 +839,9 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
                         <td className="px-2 py-3 font-bold text-blue-600 border-r border-gray-50">{row.j_nonformal_n > 0 ? row.j_nonformal_n.toLocaleString() : '-'}</td>
                         <td className="px-2 py-3 font-bold text-orange-600 border-r border-gray-50">{row.j_nonformal_s > 0 ? row.j_nonformal_s.toLocaleString() : '-'}</td>
                         
-                        <td className="px-4 py-3 font-black text-gray-900 bg-gray-50 group-hover:bg-gray-100 transition-colors border-l border-gray-200">{row.total_sek.toLocaleString()}</td>
+                        <td className="px-4 py-3 font-black text-gray-900 bg-gray-50 group-hover:bg-gray-100 transition-colors border-l border-gray-200">
+                          {(activeView === 'ROMBEL' ? row.total_rombel : row.total_sek).toLocaleString()}
+                        </td>
                       </>
                     ) : (
                       <>
@@ -888,7 +911,9 @@ export default function DapodikSekolah({ selectedYear = '2026' }) {
                        <td className="px-2 py-4 border-t-2 border-gray-300 text-blue-700">{grandTotals.j_nonformal_n.toLocaleString()}</td>
                        <td className="px-2 py-4 border-t-2 border-gray-300 border-r border-gray-200 text-orange-700">{grandTotals.j_nonformal_s.toLocaleString()}</td>
                        
-                       <td className="px-4 py-4 border-t-2 border-gray-300 text-gray-900 bg-gray-200/50 text-sm">{grandTotals.total_sek.toLocaleString()}</td>
+                       <td className="px-4 py-4 border-t-2 border-gray-300 text-gray-900 bg-gray-200/50 text-sm">
+                         {(activeView === 'ROMBEL' ? grandTotals.total_rombel : grandTotals.total_sek).toLocaleString()}
+                       </td>
                     </>
                   ) : (
                     <>

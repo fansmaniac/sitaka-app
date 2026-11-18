@@ -719,7 +719,7 @@ export default function AdminMesinKalkulasi({ onBack }) {
 
 
 // =====================================================================
-  // TAHAP 2: PRE-KALKULASI DATA GURU (OPTIMIZED ANTI-TRANSACTION TOO BIG)
+  // TAHAP 2: PRE-KALKULASI DATA GURU (ANTI TRANSACTION TOO BIG SAAT DELETE & WRITE)
   // =====================================================================
   const handleCalculateDashboardGuru = async (year) => {
     setUploading(true);
@@ -735,7 +735,7 @@ export default function AdminMesinKalkulasi({ onBack }) {
         setUploading(false); return;
       }
 
-      // 1. Buat peta referensi sekolah yang ringan di memori
+      // 1. Peta Referensi Sekolah
       const mapSekolah = new Map();
       snapSekolah.forEach(docSnap => {
         const arr = docSnap.data().data;
@@ -760,7 +760,6 @@ export default function AdminMesinKalkulasi({ onBack }) {
       setUploadProgress(20);
       setProgressLabel(`Menarik Data PTK Mentah ${year}...`);
 
-      // Filter langsung berdasarkan tahun_data jika ada, fallback ke semua jika diperlukan
       let snapPtk = await getDocs(query(collection(db, 'dapodik_ptk_chunks'), where("tahun_data", "==", year)));
       if (snapPtk.empty) {
         snapPtk = await getDocs(collection(db, 'dapodik_ptk_chunks'));
@@ -772,40 +771,11 @@ export default function AdminMesinKalkulasi({ onBack }) {
       }
 
       setUploadProgress(35);
-      setProgressLabel(`Membersihkan Agregasi Guru Lama...`);
-
-      const snapOld = await getDocs(collection(db, 'guru_agregasi'));
-      const docsToDelete = [];
-      snapOld.forEach(d => {
-        if (d.id.startsWith(`guru_${year}_chunk_`) || d.id === `summary_${year}`) {
-          docsToDelete.push(d.ref);
-        }
-      });
-
-      if (docsToDelete.length > 0) {
-        let delBatch = writeBatch(db);
-        let delCount = 0;
-        for (let i = 0; i < docsToDelete.length; i++) {
-          delBatch.delete(docsToDelete[i]);
-          delCount++;
-          // Batch delete dibatasi 50 dokumen per commit agar transaksi tetap ringan
-          if (delCount === 50 || i === docsToDelete.length - 1) {
-            await delBatch.commit();
-            delBatch = writeBatch(db);
-            delCount = 0;
-            await new Promise(r => setTimeout(r, 30)); 
-          }
-        }
-      }
-
-      setUploadProgress(50);
       setProgressLabel(`Memfilter & Mengompresi Data Guru Induk...`);
 
       const compactGuruList = [];
       let processedDocs = 0;
-      const totalPtkDocs = snapPtk.docs.length;
 
-      // 2. Proses per chunk menggunakan FastExtractor (Hemat Memori & Anti Lag untuk >70.000 data)
       for (const docSnap of snapPtk.docs) {
         processedDocs++;
         const d = docSnap.data();
@@ -852,19 +822,18 @@ export default function AdminMesinKalkulasi({ onBack }) {
           }
         }
         if (processedDocs % 5 === 0) {
-          await new Promise(r => setTimeout(r, 10)); // Beri ruang Garbage Collector browser
+          await new Promise(r => setTimeout(r, 10));
         }
       }
 
-      setUploadProgress(70);
-
-      // 3. CHUNK_SIZE diturunkan dari 2500 ke 1000 agar ukuran per dokumen ~350KB (Aman di bawah limit 1MB Firestore)
-      const CHUNK_SIZE = 1000;
+      // 2. Simpan Chunks Baru (CHUNK_SIZE = 800, sekitar ~280KB per dokumen, 100% aman)
+      // setDoc otomatis menimpa (overwrite) chunk_0, chunk_1, dst tanpa perlu batch delete besar!
+      const CHUNK_SIZE = 800;
       const totalChunks = Math.ceil(compactGuruList.length / CHUNK_SIZE);
       const currentTime = new Date().toISOString();
 
       for (let i = 0; i < totalChunks; i++) {
-        setProgressLabel(`Menyimpan Chunk Guru ${i + 1}/${totalChunks} (${compactGuruList.length.toLocaleString('id-ID')} Data)...`);
+        setProgressLabel(`Menyimpan Chunk Guru ${i + 1}/${totalChunks} (${compactGuruList.length.toLocaleString('id-ID')} Guru)...`);
         const chunkData = compactGuruList.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
         
         await setDoc(doc(db, 'guru_agregasi', `guru_${year}_chunk_${i}`), {
@@ -874,16 +843,32 @@ export default function AdminMesinKalkulasi({ onBack }) {
           last_updated: currentTime
         });
 
-        setUploadProgress(70 + Math.floor(((i + 1) / totalChunks) * 28));
-        await new Promise(r => setTimeout(r, 25)); // Cegah write stream resource-exhausted
+        setUploadProgress(50 + Math.floor(((i + 1) / totalChunks) * 40));
+        await new Promise(r => setTimeout(r, 25));
       }
 
+      // 3. Simpan Dokumen Summary
       await setDoc(doc(db, 'guru_agregasi', `summary_${year}`), {
         tahun_data: year,
         total_chunks: totalChunks,
         total_guru: compactGuruList.length,
         last_updated: currentTime
       });
+
+      // 4. Bersihkan sisa chunk ekor (jika sebelumnya ada chunk dengan index >= totalChunks)
+      // Dihapus satu per satu dengan deleteDoc (bukan writeBatch) agar tidak terkena limit 10MB
+      setUploadProgress(95);
+      setProgressLabel(`Membersihkan Sisa Dokumen Lama...`);
+      const snapOld = await getDocs(query(collection(db, 'guru_agregasi'), where("tahun_data", "==", year)));
+      for (const d of snapOld.docs) {
+        if (d.id.startsWith(`guru_${year}_chunk_`)) {
+          const idx = parseInt(d.id.replace(`guru_${year}_chunk_`, ''), 10);
+          if (!isNaN(idx) && idx >= totalChunks) {
+            await deleteDoc(d.ref);
+            await new Promise(r => setTimeout(r, 20));
+          }
+        }
+      }
 
       setUploadProgress(100);
       alert(`KALKULASI SUKSES!\n\nPre-Kalkulasi Ringkasan Guru (Tahap 2) tahun ${year} sebanyak ${compactGuruList.length.toLocaleString('id-ID')} guru berhasil diproses ke dalam ${totalChunks} chunks.`);
@@ -896,7 +881,6 @@ export default function AdminMesinKalkulasi({ onBack }) {
       setUploading(false);
     }
   };
-
 
   // =====================================================================
   // TAHAP 3: PRE-KALKULASI DATA PESERTA DIDIK (DAPODIKPESERTADIDIK.JSX & RINCIAN)

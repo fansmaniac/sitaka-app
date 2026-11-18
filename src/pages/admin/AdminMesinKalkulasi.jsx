@@ -718,8 +718,8 @@ export default function AdminMesinKalkulasi({ onBack }) {
   };
 
 
-  // =====================================================================
-  // TAHAP 2: PRE-KALKULASI DATA GURU (DAPODIKGURU.JSX & RINCIAN MODALS)
+// =====================================================================
+  // TAHAP 2: PRE-KALKULASI DATA GURU (OPTIMIZED ANTI-TRANSACTION TOO BIG)
   // =====================================================================
   const handleCalculateDashboardGuru = async (year) => {
     setUploading(true);
@@ -735,121 +735,147 @@ export default function AdminMesinKalkulasi({ onBack }) {
         setUploading(false); return;
       }
 
+      // 1. Buat peta referensi sekolah yang ringan di memori
       const mapSekolah = new Map();
-      snapSekolah.forEach(doc => {
-          const arr = doc.data().data;
-          if (Array.isArray(arr)) {
-              for (let j = 0; j < arr.length; j++) {
-                  const s = arr[j];
-                  const npsn = cleanNpsn(getVal(s, 'npsn'));
-                  if (npsn) mapSekolah.set(npsn, s);
-              }
+      snapSekolah.forEach(docSnap => {
+        const arr = docSnap.data().data;
+        if (Array.isArray(arr) && arr.length > 0) {
+          const getVSek = createFastExtractor(arr[0]);
+          for (let j = 0; j < arr.length; j++) {
+            const s = arr[j];
+            const npsn = cleanNpsn(getVSek(s, 'npsn'));
+            if (npsn) {
+              mapSekolah.set(npsn, {
+                kabupaten: cleanKabupatenName(getVSek(s, 'kabupaten') || getVSek(s, 'Kabupaten/Kota')),
+                kecamatan: String(getVSek(s, 'kecamatan') || 'TIDAK DIKETAHUI').trim().toUpperCase(),
+                nama_sekolah: String(getVSek(s, 'nama_sekolah') || getVSek(s, 'nama_satuan_pendidikan') || '-').trim().toUpperCase(),
+                bentuk_pendidikan: String(getVSek(s, 'bentuk_pendidikan') || getVSek(s, 'jenjang') || '').trim().toUpperCase(),
+                status_sekolah: String(getVSek(s, 'status_sekolah') || getVSek(s, 'status')).trim().toUpperCase()
+              });
+            }
           }
+        }
       });
 
       setUploadProgress(20);
       setProgressLabel(`Menarik Data PTK Mentah ${year}...`);
 
-      const qPtk = query(collection(db, 'dapodik_ptk_chunks'));
-      const snapPtk = await getDocs(qPtk);
+      // Filter langsung berdasarkan tahun_data jika ada, fallback ke semua jika diperlukan
+      let snapPtk = await getDocs(query(collection(db, 'dapodik_ptk_chunks'), where("tahun_data", "==", year)));
+      if (snapPtk.empty) {
+        snapPtk = await getDocs(collection(db, 'dapodik_ptk_chunks'));
+      }
       
       if (snapPtk.empty) {
         alert("Database PTK Chunks Kosong! Silakan upload file data PTK/Guru di Database Master terlebih dahulu.");
         setUploading(false); return;
       }
 
-      let allPtkData = [];
-      snapPtk.forEach(doc => {
-        const d = doc.data();
-        if (d.data && (String(d.tahun_data) === String(year) || !d.tahun_data)) {
-           const arr = d.data;
-           if (Array.isArray(arr)) {
-               for (let j = 0; j < arr.length; j++) allPtkData.push(arr[j]);
-           }
-        }
-      });
-
-      setUploadProgress(40);
+      setUploadProgress(35);
       setProgressLabel(`Membersihkan Agregasi Guru Lama...`);
 
       const snapOld = await getDocs(collection(db, 'guru_agregasi'));
       const docsToDelete = [];
       snapOld.forEach(d => {
-         if (d.id.startsWith(`guru_${year}_chunk_`) || d.id === `summary_${year}`) {
-            docsToDelete.push(d.ref);
-         }
+        if (d.id.startsWith(`guru_${year}_chunk_`) || d.id === `summary_${year}`) {
+          docsToDelete.push(d.ref);
+        }
       });
 
       if (docsToDelete.length > 0) {
-          let delBatch = writeBatch(db);
-          let delCount = 0;
-          for (let i = 0; i < docsToDelete.length; i++) {
-              delBatch.delete(docsToDelete[i]);
-              delCount++;
-              if (delCount === 100 || i === docsToDelete.length - 1) {
-                  await delBatch.commit();
-                  delBatch = writeBatch(db);
-                  delCount = 0;
-                  await new Promise(r => setTimeout(r, 50)); 
-              }
+        let delBatch = writeBatch(db);
+        let delCount = 0;
+        for (let i = 0; i < docsToDelete.length; i++) {
+          delBatch.delete(docsToDelete[i]);
+          delCount++;
+          // Batch delete dibatasi 50 dokumen per commit agar transaksi tetap ringan
+          if (delCount === 50 || i === docsToDelete.length - 1) {
+            await delBatch.commit();
+            delBatch = writeBatch(db);
+            delCount = 0;
+            await new Promise(r => setTimeout(r, 30)); 
           }
+        }
       }
 
       setUploadProgress(50);
       setProgressLabel(`Memfilter & Mengompresi Data Guru Induk...`);
 
       const compactGuruList = [];
+      let processedDocs = 0;
+      const totalPtkDocs = snapPtk.docs.length;
 
-      allPtkData.forEach(p => {
-         const jenisPtk = String(p.jenis_ptk || p['Jenis PTK'] || p.jenisptk || '').toUpperCase();
-         const isGuru = jenisPtk.includes('GURU');
-         
-         const statusTugas = String(p.status_tugas || p.ptk_induk || p.statustugas || '').trim().toUpperCase();
-         const isInduk = statusTugas === 'INDUK' || statusTugas === '1' || statusTugas === 'YA' || statusTugas === 'Y' || statusTugas.includes('INDUK');
-         
-         if(isGuru && isInduk) {
-            const npsnRaw = cleanNpsn(p.npsn || p.NPSN || '');
-            const s = mapSekolah.get(npsnRaw) || {};
-            
-            const kabupaten = cleanKabupatenName(getVal(p, 'kabupaten') || getVal(s, 'kabupaten') || getVal(s, 'Kabupaten/Kota'));
-            const kecamatan = String(getVal(p, 'kecamatan') || getVal(s, 'kecamatan') || 'TIDAK DIKETAHUI').trim().toUpperCase();
-            const nama_sekolah = String(getVal(s, 'nama_sekolah') || getVal(s, 'nama_satuan_pendidikan') || getVal(p, 'nama_sekolah') || '-').toUpperCase();
-            const bentuk_pendidikan = String(getVal(s, 'bentuk_pendidikan') || getVal(s, 'jenjang') || getVal(p, 'bentuk_pendidikan') || '').toUpperCase();
-            const status_sekolah = String(getVal(s, 'status_sekolah') || getVal(p, 'status_sekolah')).toUpperCase() === 'NEGERI' ? 'NEGERI' : 'SWASTA';
-            const nama_guru = String(getVal(p, 'nama') || getVal(p, 'nama_ptk') || '-').toUpperCase();
+      // 2. Proses per chunk menggunakan FastExtractor (Hemat Memori & Anti Lag untuk >70.000 data)
+      for (const docSnap of snapPtk.docs) {
+        processedDocs++;
+        const d = docSnap.data();
+        if (d.data && (String(d.tahun_data) === String(year) || !d.tahun_data)) {
+          const arr = d.data;
+          if (Array.isArray(arr) && arr.length > 0) {
+            const getVPtk = createFastExtractor(arr[0]);
 
-            compactGuruList.push({
-              npsn: npsnRaw,
-              nama: nama_guru,
-              kabupaten,
-              kecamatan,
-              nama_sekolah,
-              bentuk_pendidikan,
-              status_sekolah,
-              gender: String(getVal(p, 'gender') || getVal(p, 'jenis_kelamin')),
-              pendidikan: String(getVal(p, 'pendidikan')),
-              status_kepegawaian: String(getVal(p, 'status_kepegawaian')),
-              bidang_studi_sertifikasi: String(getVal(p, 'bidang_studi_sertifikasi')),
-              tanggal_lahir: String(getVal(p, 'tanggal_lahir'))
-            });
-         }
-      });
+            for (let j = 0; j < arr.length; j++) {
+              const p = arr[j];
+              const jenisPtk = String(getVPtk(p, 'jenis_ptk') || p.jenis_ptk || p['Jenis PTK'] || '').toUpperCase();
+              if (!jenisPtk.includes('GURU')) continue;
+
+              const statusTugas = String(getVPtk(p, 'status_tugas') || getVPtk(p, 'ptk_induk') || p.status_tugas || '').trim().toUpperCase();
+              const isInduk = statusTugas === 'INDUK' || statusTugas === '1' || statusTugas === 'YA' || statusTugas === 'Y' || statusTugas.includes('INDUK');
+              if (!isInduk) continue;
+
+              const npsnRaw = cleanNpsn(getVPtk(p, 'npsn') || p.npsn || p.NPSN || '');
+              const s = mapSekolah.get(npsnRaw) || {};
+
+              const kabupaten = cleanKabupatenName(getVPtk(p, 'kabupaten') || s.kabupaten);
+              const kecamatan = String(getVPtk(p, 'kecamatan') || s.kecamatan || 'TIDAK DIKETAHUI').trim().toUpperCase();
+              const nama_sekolah = String(s.nama_sekolah || getVPtk(p, 'nama_sekolah') || '-').trim().toUpperCase();
+              const bentuk_pendidikan = String(s.bentuk_pendidikan || getVPtk(p, 'bentuk_pendidikan') || '').trim().toUpperCase();
+              const rawStatusSek = String(s.status_sekolah || getVPtk(p, 'status_sekolah') || '').trim().toUpperCase();
+              const status_sekolah = rawStatusSek === 'NEGERI' ? 'NEGERI' : 'SWASTA';
+              const nama_guru = String(getVPtk(p, 'nama') || getVPtk(p, 'nama_ptk') || '-').trim().toUpperCase();
+
+              compactGuruList.push({
+                npsn: npsnRaw,
+                nama: nama_guru,
+                kabupaten,
+                kecamatan,
+                nama_sekolah,
+                bentuk_pendidikan,
+                status_sekolah,
+                gender: String(getVPtk(p, 'gender') || getVPtk(p, 'jenis_kelamin') || '').trim(),
+                pendidikan: String(getVPtk(p, 'pendidikan') || '').trim(),
+                status_kepegawaian: String(getVPtk(p, 'status_kepegawaian') || '').trim(),
+                bidang_studi_sertifikasi: String(getVPtk(p, 'bidang_studi_sertifikasi') || '').trim(),
+                tanggal_lahir: String(getVPtk(p, 'tanggal_lahir') || '').trim()
+              });
+            }
+          }
+        }
+        if (processedDocs % 5 === 0) {
+          await new Promise(r => setTimeout(r, 10)); // Beri ruang Garbage Collector browser
+        }
+      }
 
       setUploadProgress(70);
-      setProgressLabel(`Menyimpan ${compactGuruList.length.toLocaleString('id-ID')} Data Guru Terkompresi...`);
 
-      const CHUNK_SIZE = 2500;
+      // 3. CHUNK_SIZE diturunkan dari 2500 ke 1000 agar ukuran per dokumen ~350KB (Aman di bawah limit 1MB Firestore)
+      const CHUNK_SIZE = 1000;
       const totalChunks = Math.ceil(compactGuruList.length / CHUNK_SIZE);
       const currentTime = new Date().toISOString();
 
       for (let i = 0; i < totalChunks; i++) {
+        setProgressLabel(`Menyimpan Chunk Guru ${i + 1}/${totalChunks} (${compactGuruList.length.toLocaleString('id-ID')} Data)...`);
         const chunkData = compactGuruList.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        
         await setDoc(doc(db, 'guru_agregasi', `guru_${year}_chunk_${i}`), {
           tahun_data: year,
           chunk_index: i,
           data_agregasi: chunkData,
           last_updated: currentTime
         });
+
+        setUploadProgress(70 + Math.floor(((i + 1) / totalChunks) * 28));
+        await new Promise(r => setTimeout(r, 25)); // Cegah write stream resource-exhausted
       }
 
       await setDoc(doc(db, 'guru_agregasi', `summary_${year}`), {
@@ -860,12 +886,12 @@ export default function AdminMesinKalkulasi({ onBack }) {
       });
 
       setUploadProgress(100);
-      alert(`KALKULASI SUKSES!\n\nPre-Kalkulasi Ringkasan Guru (Tahap 2) tahun ${year} berhasil diproses.\nBrowser publik sekarang siap mengakses rincian data guru dengan super ringan.`);
+      alert(`KALKULASI SUKSES!\n\nPre-Kalkulasi Ringkasan Guru (Tahap 2) tahun ${year} sebanyak ${compactGuruList.length.toLocaleString('id-ID')} guru berhasil diproses ke dalam ${totalChunks} chunks.`);
       checkCalcStatus();
 
     } catch (error) {
-      console.error(error);
-      alert("Terjadi kesalahan sistem saat memproses kalkulasi Guru.");
+      console.error("Error Kalkulasi Guru:", error);
+      alert(`Terjadi kesalahan sistem saat memproses kalkulasi Guru:\n${error.message}`);
     } finally {
       setUploading(false);
     }

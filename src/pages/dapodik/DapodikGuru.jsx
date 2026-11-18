@@ -309,21 +309,27 @@ export default function DapodikGuru({ selectedYear = '2026' }) {
   const isSemuaJenjangView = activeKategori === 'SEMUA' && activeBentuk === 'SEMUA';
 
   // -------------------------------------------------------------------------
-  // MENGAMBIL DATA DARI KOLEKSI "guru_agregasi"
+  // MENGAMBIL DATA DARI KOLEKSI "guru_agregasi" (OPTIMIZED & CACHE SYNC)
   // -------------------------------------------------------------------------
   useEffect(() => {
     const fetchDataAgregasi = async () => {
       setLoading(true);
-      const cacheKey = `guru_agregasi_v1_${selectedYear}`;
+      const cacheKey = `guru_agregasi_v2_${selectedYear}`;
       
       try {
+        // 1. Ambil dokumen summary terlebih dahulu untuk cek timestamp & total_chunks
         const summaryRef = doc(db, 'guru_agregasi', `summary_${selectedYear}`);
         const summarySnap = await getDoc(summaryRef);
         
         let lastUpdatedStr = '';
+        let serverLastUpdatedIso = '';
+        let totalChunksExpected = null;
+
         if (summarySnap.exists()) {
           const docData = summarySnap.data();
+          totalChunksExpected = docData.total_chunks ?? null;
           if (docData.last_updated) {
+            serverLastUpdatedIso = docData.last_updated;
             const d = new Date(docData.last_updated);
             const monthNames = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
             lastUpdatedStr = `${d.getDate()} ${monthNames[d.getMonth()]} ${d.getFullYear()} Pukul ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -331,30 +337,60 @@ export default function DapodikGuru({ selectedYear = '2026' }) {
           }
         }
 
+        // 2. Cek Cache Lokal & pastikan versinya sama dengan hasil kalkulasi terbaru Admin
         const cachedData = await getFromCache(cacheKey);
-        if (cachedData) {
-          if (Array.isArray(cachedData)) {
-             setDataGuru(cachedData); 
-          } else {
-             setDataGuru(cachedData.data || []); 
+        if (cachedData && cachedData.data && cachedData.data.length > 0) {
+          const isCacheFresh = !serverLastUpdatedIso || cachedData.serverIso === serverLastUpdatedIso;
+          if (isCacheFresh) {
+            setDataGuru(cachedData.data);
+            if (cachedData.date && !lastUpdatedStr) setFetchedDate(cachedData.date);
+            setLoading(false);
+            return;
           }
-          setLoading(false);
-          return; 
         }
 
-        const qChunks = query(collection(db, 'guru_agregasi'), where('tahun_data', '==', selectedYear));
-        const snapChunks = await getDocs(qChunks);
+        // 3. Tarik seluruh chunks tahun terkait dari Firestore
+        let qChunks = query(collection(db, 'guru_agregasi'), where('tahun_data', '==', String(selectedYear)));
+        let snapChunks = await getDocs(qChunks);
+
+        if (snapChunks.empty) {
+          qChunks = query(collection(db, 'guru_agregasi'), where('tahun_data', '==', Number(selectedYear)));
+          snapChunks = await getDocs(qChunks);
+        }
         
-        let allData = [];
-        snapChunks.forEach(doc => {
-          if (doc.id.includes('_chunk_')) {
-             const chunkArr = doc.data().data_agregasi || [];
-             allData.push(...chunkArr);
+        // Urutkan berdasarkan chunk_index dan batasi sesuai total_chunks dari summary
+        const validChunkDocs = [];
+        snapChunks.forEach(docSnap => {
+          if (docSnap.id.startsWith(`guru_${selectedYear}_chunk_`) || docSnap.id.includes('_chunk_')) {
+            const cData = docSnap.data();
+            const cIdx = typeof cData.chunk_index === 'number' ? cData.chunk_index : 0;
+            if (totalChunksExpected === null || cIdx < totalChunksExpected) {
+              validChunkDocs.push({ idx: cIdx, arr: cData.data_agregasi });
+            }
           }
         });
 
+        validChunkDocs.sort((a, b) => a.idx - b.idx);
+
+        // Gunakan loop biasa (bukan spread push) agar aman untuk >70.000 data
+        const allData = [];
+        for (let i = 0; i < validChunkDocs.length; i++) {
+          const chunkArr = validChunkDocs[i].arr;
+          if (Array.isArray(chunkArr)) {
+            for (let j = 0; j < chunkArr.length; j++) {
+              allData.push(chunkArr[j]);
+            }
+          }
+        }
+
         setDataGuru(allData);
-        await saveToCache(cacheKey, { data: allData, date: lastUpdatedStr });
+        if (allData.length > 0) {
+          await saveToCache(cacheKey, { 
+            data: allData, 
+            date: lastUpdatedStr,
+            serverIso: serverLastUpdatedIso 
+          });
+        }
 
       } catch (e) {
         console.error("Gagal menarik data guru agregasi", e);

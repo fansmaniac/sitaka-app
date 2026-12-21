@@ -1,13 +1,72 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   Loader2, HardHat, FileSpreadsheet, Building2, MapPin, 
-  Eye, Search, X, Download, ChevronLeft, ChevronRight, School
+  Eye, Search, X, Download, ChevronLeft, ChevronRight, School, RefreshCw
 } from 'lucide-react';
 import { db } from '../../../firebase/config';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import ExcelJS from 'exceljs';
 
+// =====================================================================
+// UTILITY: CACHING LOKAL (INDEXEDDB)
+// =====================================================================
+const DB_NAME = "SitakaCacheDB_SarprasKondisi";
+const STORE_NAME = "sarprasKondisiData";
+const CACHE_EXPIRY_HOURS = 12;
+
+const initDB = () => {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = (e) => {
+      const database = e.target.result;
+      if (!database.objectStoreNames.contains(STORE_NAME)) {
+        database.createObjectStore(STORE_NAME);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+};
+
+const saveToCache = async (key, data) => {
+  try {
+    const database = await initDB();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put({ data, timestamp: Date.now() }, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (err) {
+    console.warn("Gagal menyimpan cache Kondisi Sarpras:", err);
+  }
+};
+
+const getFromCache = async (key) => {
+  try {
+    const database = await initDB();
+    return new Promise((resolve) => {
+      const tx = database.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => {
+        const result = req.result;
+        if (result) {
+          const hoursOld = (Date.now() - result.timestamp) / (1000 * 60 * 60);
+          if (hoursOld < CACHE_EXPIRY_HOURS) return resolve(result.data);
+        }
+        resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch (err) {
+    return null;
+  }
+};
+
+// =====================================================================
+// UTILITY FUNCTIONS
+// =====================================================================
 const KABUPATEN_LIST = [
   "BENGKAYANG", "KAPUAS HULU", "KAYONG UTARA", "KETAPANG", 
   "KUBU RAYA", "LANDAK", "MELAWI", "MEMPAWAH", "PONTIANAK", 
@@ -81,6 +140,7 @@ export default function DapodikSarprasKondisi({ selectedYear = '2026' }) {
   const [rawSekolah, setRawSekolah] = useState([]);
   const [rawSarpras, setRawSarpras] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   // State untuk Filter Komponen Utama
   const [filterWilayah, setFilterWilayah] = useState('SEMUA');
@@ -97,44 +157,65 @@ export default function DapodikSarprasKondisi({ selectedYear = '2026' }) {
   const [currentPage, setCurrentPage] = useState(1);
   const rowsPerPage = 15;
 
-  // 1. Ambil Data dari Firebase (Sekolah Agregasi & Sarpras Raw)
-  useEffect(() => {
-    const fetchRawData = async () => {
+  // 1. Ambil Data dari Cache IndexedDB atau Firebase (Sekolah Agregasi & Sarpras Raw)
+  const fetchRawData = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh) {
+      setIsRefreshing(true);
+    } else {
       setLoading(true);
-      try {
-        const sekolahRef = query(collection(db, 'sekolah_agregasi'), where("tahun_data", "==", selectedYear));
-        const sarprasRef = query(collection(db, 'data_sarpras_chunks'), where("tahun_data", "==", selectedYear));
-        
-        const [sekolahSnap, sarprasSnap] = await Promise.all([
-          getDocs(sekolahRef),
-          getDocs(sarprasRef)
-        ]);
+    }
 
-        const sekolahList = [];
-        sekolahSnap.forEach(doc => {
-          if (doc.id.includes('_chunk_')) {
-             const chunk = doc.data().data_agregasi || [];
-             sekolahList.push(...chunk);
-          }
-        });
+    const cacheKey = `sarpras_kondisi_v1_${selectedYear}`;
 
-        const sarprasList = [];
-        sarprasSnap.forEach(doc => {
-          const chunk = doc.data().data || [];
-          sarprasList.push(...chunk);
-        });
-
-        setRawSekolah(sekolahList);
-        setRawSarpras(sarprasList);
-      } catch (error) {
-        console.error("Gagal menarik data Kondisi Sarpras:", error);
-      } finally {
-        setLoading(false);
+    try {
+      if (!forceRefresh) {
+        const cachedData = await getFromCache(cacheKey);
+        if (cachedData && Array.isArray(cachedData.sekolahList) && Array.isArray(cachedData.sarprasList)) {
+          setRawSekolah(cachedData.sekolahList);
+          setRawSarpras(cachedData.sarprasList);
+          setLoading(false);
+          return;
+        }
       }
-    };
 
-    fetchRawData();
+      const sekolahRef = query(collection(db, 'sekolah_agregasi'), where("tahun_data", "==", selectedYear));
+      const sarprasRef = query(collection(db, 'data_sarpras_chunks'), where("tahun_data", "==", selectedYear));
+      
+      const [sekolahSnap, sarprasSnap] = await Promise.all([
+        getDocs(sekolahRef),
+        getDocs(sarprasRef)
+      ]);
+
+      const sekolahList = [];
+      sekolahSnap.forEach(doc => {
+        if (doc.id.includes('_chunk_')) {
+          const chunk = doc.data().data_agregasi || [];
+          sekolahList.push(...chunk);
+        }
+      });
+
+      const sarprasList = [];
+      sarprasSnap.forEach(doc => {
+        const chunk = doc.data().data || [];
+        sarprasList.push(...chunk);
+      });
+
+      setRawSekolah(sekolahList);
+      setRawSarpras(sarprasList);
+
+      // Simpan hasil terbaru ke IndexedDB
+      await saveToCache(cacheKey, { sekolahList, sarprasList });
+    } catch (error) {
+      console.error("Gagal menarik data Kondisi Sarpras:", error);
+    } finally {
+      setLoading(false);
+      setIsRefreshing(false);
+    }
   }, [selectedYear]);
+
+  useEffect(() => {
+    fetchRawData(false);
+  }, [fetchRawData]);
 
   // Reset halaman modal saat filter di dalam modal berubah
   useEffect(() => {
@@ -524,6 +605,16 @@ export default function DapodikSarprasKondisi({ selectedYear = '2026' }) {
               <option value="SWASTA">Swasta</option>
             </select>
           </div>
+
+          {/* Tombol Muat Ulang Paksa dari Firebase */}
+          <button
+            onClick={() => fetchRawData(true)}
+            disabled={isRefreshing}
+            title="Sinkronkan ulang data terbaru dari server"
+            className="flex items-center justify-center p-2 bg-white text-gray-500 hover:text-amber-600 hover:border-amber-300 rounded-xl border border-gray-200 shadow-sm transition-all active:scale-95 disabled:opacity-50"
+          >
+            <RefreshCw size={15} className={isRefreshing ? 'animate-spin text-amber-600' : ''} />
+          </button>
 
           {/* Tombol Unduh Format Excel */}
           <button
